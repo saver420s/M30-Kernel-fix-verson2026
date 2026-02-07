@@ -1,0 +1,13 @@
+*.o
+*.ko
+*.obj
+*.elf
+*.bin
+*.img
+*.gz
+vmlinux
+System.map
+.config
+.tmp_*
+include/generated/
+arch/arm64/boot/

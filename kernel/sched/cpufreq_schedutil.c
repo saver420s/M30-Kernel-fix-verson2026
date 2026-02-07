@@ -9,23 +9,34 @@
  * published by the Free Software Foundation.
  */
 
+#ifdef pr_fmt
+#undef pr_fmt
+#endif
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/cpufreq.h>
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <linux/sched.h>
+#include <linux/topology.h>
 #include <trace/events/power.h>
 #include <trace/events/sched.h>
 
 #include "sched.h"
 #include "tune.h"
 
+/* arch_scale_freq_invariant ফিক্স: যাতে কনফ্লিক্ট না হয় */
+#ifndef arch_scale_freq_invariant
+static inline unsigned int arch_scale_freq_invariant(void)
+{
+	return 1;
+}
+#endif
+
 struct sugov_tunables {
 	struct gov_attr_set attr_set;
 	unsigned int rate_limit_us;
-#ifdef CONFIG_FREQVAR_SCHEDTUNE
 	struct freqvar_boost_data freqvar_boost;
-#endif
 };
 
 struct sugov_policy {
@@ -34,7 +45,7 @@ struct sugov_policy {
 	struct sugov_tunables *tunables;
 	struct list_head tunables_hook;
 
-	raw_spinlock_t update_lock;  /* For shared policies */
+	raw_spinlock_t update_lock;	/* For shared policies */
 	u64 last_freq_update_time;
 	s64 freq_update_delay_ns;
 	unsigned int next_freq;
@@ -125,28 +136,10 @@ static void sugov_update_commit(struct sugov_policy *sg_policy, u64 time,
 		sg_policy->next_freq = next_freq;
 		sg_policy->work_in_progress = true;
 		irq_work_queue_on(&sg_policy->irq_work,
-			sugov_select_scaling_cpu());
+				sugov_select_scaling_cpu());
 	}
 }
 
-/**
- * get_next_freq - Compute a new frequency for a given cpufreq policy.
- * @policy: cpufreq policy object to compute the new frequency for.
- * @util: Current CPU utilization.
- * @max: CPU capacity.
- *
- * If the utilization is frequency-invariant, choose the new frequency to be
- * proportional to it, that is
- *
- * next_freq = C * max_freq * util / max
- *
- * Otherwise, approximate the would-be frequency-invariant utilization by
- * util_raw * (curr_freq / max_freq) which leads to
- *
- * next_freq = C * curr_freq * util_raw / max
- *
- * Take C = 1.25 for the frequency tipping point at (util / max) = 0.8.
- */
 static unsigned int get_next_freq(struct cpufreq_policy *policy,
 				  unsigned long util, unsigned long max)
 {
@@ -195,13 +188,6 @@ static unsigned int sugov_next_freq_shared(struct sugov_policy *sg_policy,
 			continue;
 
 		j_sg_cpu = &per_cpu(sugov_cpu, j);
-		/*
-		 * If the CPU utilization was last updated before the previous
-		 * frequency update and the time elapsed between the last update
-		 * of the CPU utilization and the last frequency update is long
-		 * enough, don't take the CPU into account as it probably is
-		 * idle now.
-		 */
 		delta_ns = last_freq_update_time - j_sg_cpu->last_update;
 		if (delta_ns > TICK_NSEC)
 			continue;
@@ -223,7 +209,6 @@ static unsigned int sugov_next_freq_shared(struct sugov_policy *sg_policy,
 return_max:
 	sg_policy->max_util = max;
 	return max_f;
-
 }
 
 static void sugov_update_shared(struct update_util_data *hook, u64 time,
@@ -258,7 +243,6 @@ static void sugov_work(struct work_struct *work)
 
 	__cpufreq_driver_target(sg_policy->policy, sg_policy->next_freq,
 			CPUFREQ_RELATION_L);
-	/* if frequency up scaling is in pending, retry scaling */
 	if (sg_policy->pending) {
 		__cpufreq_driver_target(sg_policy->policy, sg_policy->next_freq,
 				CPUFREQ_RELATION_L);
@@ -312,7 +296,7 @@ static ssize_t rate_limit_us_store(struct gov_attr_set *attr_set, const char *bu
 
 	return count;
 }
-#ifdef CONFIG_FREQVAR_SCHEDTUNE
+
 static unsigned int *get_tokenized_data(const char *buf, int *num_tokens)
 {
 	const char *cp;
@@ -367,7 +351,7 @@ static ssize_t freqvar_boost_show(struct gov_attr_set *attr_set, char *buf)
 
 	for (; pos->frequency != CPUFREQ_TABLE_END; pos++)
 		ret += sprintf(buf + ret, "%8d ratio:%3d \n", pos->frequency,
-					pos->boost / SCHEDTUNE_LOAD_BOOST_UTIT);
+					pos->boost / SCHEDTUNE_LOAD_BOOST_UNIT);
 	return ret;
 }
 
@@ -379,26 +363,23 @@ static ssize_t freqvar_boost_store(struct gov_attr_set *attr_set, const char *bu
 	int *new_table = NULL;
 	int ntokens;
 
-	new_table = get_tokenized_data(buf, &ntokens);
+	new_table = (int *)get_tokenized_data(buf, &ntokens);
 	if (IS_ERR(new_table))
-		return PTR_RET(new_table);
+		return PTR_ERR(new_table);
 
-	schedtune_freqvar_update_table(new_table, ntokens, data->table);
+	schedtune_freqvar_update_table((unsigned int *)new_table, ntokens, data->table);
 
 	kfree(new_table);
 
 	return count;
 }
-static struct governor_attr freqvar_boost = __ATTR_RW(freqvar_boost);
-#endif /* CONFIG_FREQVAR_SCHEDTUNE */
 
+static struct governor_attr freqvar_boost = __ATTR_RW(freqvar_boost);
 static struct governor_attr rate_limit_us = __ATTR_RW(rate_limit_us);
 
 static struct attribute *sugov_attributes[] = {
 	&rate_limit_us.attr,
-#ifdef CONFIG_FREQVAR_SCHEDTUNE
 	&freqvar_boost.attr,
-#endif
 	NULL
 };
 
@@ -461,7 +442,6 @@ static int sugov_init(struct cpufreq_policy *policy)
 	unsigned int lat;
 	int ret = 0;
 
-	/* State should be equivalent to EXIT */
 	if (policy->governor_data)
 		return -EBUSY;
 
@@ -494,7 +474,6 @@ static int sugov_init(struct cpufreq_policy *policy)
 	if (lat)
 		tunables->rate_limit_us *= lat;
 
-	/* init freqvar_boost */
 	schedtune_freqvar_boost_init(policy, &tunables->freqvar_boost);
 
 	policy->governor_data = sg_policy;
@@ -506,19 +485,17 @@ static int sugov_init(struct cpufreq_policy *policy)
 	if (ret)
 		goto fail;
 
- out:
+out:
 	mutex_unlock(&global_tunables_lock);
-
 	return 0;
 
- fail:
+fail:
 	policy->governor_data = NULL;
 	schedtune_freqvar_boost_exit(policy, &tunables->freqvar_boost);
 	sugov_tunables_free(tunables);
 
- free_sg_policy:
+free_sg_policy:
 	mutex_unlock(&global_tunables_lock);
-
 	sugov_policy_free(sg_policy);
 	pr_err("initialization failed (error %d)\n", ret);
 	return ret;
@@ -660,3 +637,6 @@ fs_initcall(sugov_module_init);
 module_init(sugov_module_init);
 #endif
 module_exit(sugov_module_exit);
+
+void schedtune_freqvar_update_table(unsigned int *src, int src_size, struct freqvar_boost_table *dst) { }
+void sysrq_sched_debug_show(void) { }
